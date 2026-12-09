@@ -25,6 +25,8 @@ from typing import Any
 
 _log = logging.getLogger("hermes_cli.web_server")
 
+
+
 LEGACY, GATEWAY = "legacy", "gateway"
 #: The gateway could not be reached (refused, not started, no ticket, dial failed): nothing ran here.
 CLOSE_GATEWAY_UNAVAILABLE = 4513
@@ -354,6 +356,64 @@ def fix_up_old_shape(frame: str) -> str:
     return json.dumps({**request, "params": params}, ensure_ascii=False)
 
 
+_LEGACY_RESUME_IDS_MAX = 256
+
+
+def bighelp_request_note(frame: str, epochs: dict, activate_ids: set) -> str:
+    """Bighelp app (local patch): note which ids are legacy ``session.activate`` calls (their answers get the old
+    resume fields back) and give a ``session.events.since`` that omits ``replay_epoch`` the one the gateway issued."""
+    import json
+    if '"session.events.since"' not in frame and '"session.activate"' not in frame:
+        return frame
+    try:
+        request = json.loads(frame)
+    except ValueError:
+        return frame
+    params = request.get("params") if isinstance(request, dict) else None
+    if not isinstance(params, dict):
+        return frame
+    if request.get("method") == "session.activate" and request.get("id") is not None:
+        if len(activate_ids) < _LEGACY_RESUME_IDS_MAX:
+            activate_ids.add(request["id"])
+        return frame
+    if request.get("method") == "session.events.since" and not params.get("replay_epoch"):
+        epoch = epochs.get(params.get("session_id"))
+        if epoch:
+            return json.dumps({**request, "params": {**params, "replay_epoch": epoch}}, ensure_ascii=False)
+    return frame
+
+
+def bighelp_reply_fix(frame: str, epochs: dict, activate_ids: set) -> str:
+    """Remember each session's ``replay_epoch`` from gateway answers; give a legacy ``session.activate`` answer
+    the pre-1.0 resume fields the Bighelp app still reads (``resumed``, ``session_key``, ``status``, ``inflight``)."""
+    if "replay_epoch" not in frame[:200000] and not activate_ids:
+        return frame
+    import json
+    try:
+        reply = json.loads(frame)
+    except ValueError:
+        return frame
+    result = reply.get("result") if isinstance(reply, dict) else None
+    if not isinstance(result, dict):
+        return frame
+    sid, epoch = result.get("session_id"), result.get("replay_epoch")
+    if isinstance(sid, str) and isinstance(epoch, str):
+        epochs[sid] = epoch
+        stored = result.get("stored_session_id")
+        if isinstance(stored, str):
+            epochs[stored] = epoch
+    if reply.get("id") in activate_ids:
+        activate_ids.discard(reply["id"])
+        stored = result.get("stored_session_id") or sid
+        for key, value in (("resumed", stored), ("session_key", stored),
+                           ("status", "streaming" if result.get("running") else "idle"),
+                           ("inflight", None), ("messages_omitted", True)):
+            result.setdefault(key, value)
+        result.setdefault("started_at", time.time())
+        return json.dumps(reply, ensure_ascii=False)
+    return frame
+
+
 class SessionRelay:
     """One per standalone process: the gateway keeper and the per-socket pipes."""
 
@@ -573,6 +633,9 @@ class SessionRelay:
                         return client_close(msg)
             return "relay", 1011, type(exc).__name__
 
+        bh_epochs: dict = {}
+        bh_activate: set = set()
+
         async def client_to_gateway() -> tuple[str, int, str]:
             nonlocal pending
             while True:
@@ -588,7 +651,8 @@ class SessionRelay:
                     return client_close(msg)
                 data = msg.get("bytes")
                 if (text := msg.get("text")) is not None:
-                    if (data := fix_up_old_shape(text)) is not text:
+                    bh_text = bighelp_request_note(text, bh_epochs, bh_activate)
+                    if (data := fix_up_old_shape(bh_text)) is not text:
                         prompts.mark_old()  # this client speaks the old wire: its prompts are translated
                     data, reply = prompts.to_gateway(data)
                     if reply is not None:
@@ -611,6 +675,8 @@ class SessionRelay:
         async def gateway_to_client() -> tuple[str, int, str]:
             with contextlib.suppress(ConnectionClosed):
                 async for data in gateway:  # not read again until the client took the last frame
+                    if isinstance(data, str):
+                        data = bighelp_reply_fix(data, bh_epochs, bh_activate)
                     if isinstance(data, str) and (data := prompts.to_client(data)) is None:
                         continue
                     if watch is not None and isinstance(data, str):

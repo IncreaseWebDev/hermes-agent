@@ -1524,3 +1524,22 @@ def test_bighelp_create_and_resume_shapes_are_rewritten():
 
     lazy = json.dumps({"method": "session.resume", "params": {"session_id": "s", "lazy": True, "close_on_disconnect": True}})
     assert json.loads(fix_up_old_shape(lazy))["params"] == {"session_id": "s", "omit_messages": False}
+
+
+def test_bighelp_epoch_injected_and_legacy_activate_reply():
+    import json
+    from hermes_cli.web_server_session_relay import bighelp_reply_fix, bighelp_request_note
+
+    epochs, ids = {}, set()
+    since = json.dumps({"method": "session.events.since", "id": 1, "params": {"session_id": "s1", "last_seen": 0}})
+    assert bighelp_request_note(since, epochs, ids) == since  # no epoch known yet: untouched
+
+    activate = json.dumps({"method": "session.activate", "id": 2, "params": {"session_id": "s1"}})
+    assert bighelp_request_note(activate, epochs, ids) == activate and ids == {2}
+
+    reply = json.dumps({"id": 2, "result": {"session_id": "s1", "stored_session_id": "s1", "replay_epoch": "e1", "running": False}})
+    result = json.loads(bighelp_reply_fix(reply, epochs, ids))["result"]
+    assert result["resumed"] == "s1" and result["session_key"] == "s1" and result["status"] == "idle"
+    assert result["inflight"] is None and ids == set() and epochs["s1"] == "e1"
+
+    assert json.loads(bighelp_request_note(since, epochs, ids))["params"]["replay_epoch"] == "e1"
