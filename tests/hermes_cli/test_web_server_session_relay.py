@@ -1509,3 +1509,18 @@ class TestDialDisconnectAndPipeLocking:
         assert ws.closed == []
         assert gw.closed == [(1001, "client gone")]
         assert any("client closed code=1001" in rec.getMessage() for rec in caplog.records)
+
+
+def test_bighelp_create_and_resume_shapes_are_rewritten():
+    import json
+    from hermes_cli.web_server_session_relay import fix_up_old_shape
+
+    create = json.dumps({"method": "session.create", "params": {"source": "bighelp", "title": "t"}})
+    assert json.loads(fix_up_old_shape(create))["params"] == {"source": "gui", "title": "t"}
+
+    resume = json.dumps({"method": "session.resume", "params": {"session_id": "s", "close_on_disconnect": True}})
+    out = json.loads(fix_up_old_shape(resume))
+    assert out["params"] == {"session_id": "s"}
+
+    lazy = json.dumps({"method": "session.resume", "params": {"session_id": "s", "lazy": True, "close_on_disconnect": True}})
+    assert json.loads(fix_up_old_shape(lazy))["params"] == {"session_id": "s", "omit_messages": False}

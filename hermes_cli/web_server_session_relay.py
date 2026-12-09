@@ -299,6 +299,7 @@ async def dial_gateway(home: Path, subject: str | None, *, start: bool = True):
 # - ``session.create``: ``close_on_disconnect``, ``cols`` dropped; ``reasoning_effort`` -> ``reasoning``,
 #   ``fast`` -> ``service_tier``, ``room_plumbing`` -> ``follow_profile_config``, ``idempotency_key`` ->
 #   ``request_id``, ``source: desktop`` -> ``gui``;
+# - ``session.create`` ``source: bighelp`` -> ``gui``; ``session.resume`` ``close_on_disconnect`` dropped (Bighelp app, local patch);
 # - ``session.resume`` with ``lazy``: dropped, the transcript is returned (``omit_messages: false``);
 # - ``session.activate`` (a legacy-only verb): ``session.resume`` of the same session.
 _SHAPE_METHODS = ("prompt.submit", "session.create", "session.resume", "session.activate")
@@ -315,7 +316,7 @@ def _create_params(params: dict) -> dict:
         out["follow_profile_config"] = True
     if params.get("idempotency_key") and "request_id" not in out:
         out["request_id"] = params["idempotency_key"]
-    if out.get("source") == "desktop":
+    if out.get("source") in {"desktop", "bighelp"}:  # bighelp: the Mac/iOS app names itself, gateway has no such surface
         out["source"] = "gui"
     return out
 
@@ -341,8 +342,10 @@ def fix_up_old_shape(frame: str) -> str:
         if (fixed := _create_params(params)) == params:
             return frame  # already the gateway's shape (current Desktop, the Webapp, mobile)
         params = fixed
-    elif method == "session.resume" and "lazy" in params:
-        params = {**{k: v for k, v in params.items() if k != "lazy"}, "omit_messages": False}
+    elif method == "session.resume" and ("lazy" in params or "close_on_disconnect" in params):
+        params = {k: v for k, v in params.items() if k not in {"lazy", "close_on_disconnect"}}
+        if "lazy" in request["params"]:
+            params["omit_messages"] = False
     elif method == "session.activate":
         request = {**request, "method": "session.resume"}
         params = {k: v for k, v in params.items() if k in {"session_id", "profile"}}
